@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RISC-V Instruction Inspector</title>
+<style>
+  /* ONE font (the browser default), TWO sizes only: 16px prose, 20px code. */
+  :root { --mono: monospace; --op: #b45000; --rd: #0a5fa8; --rs: #0a7a3c; --imm: #7a2faa; }
+  body {
+    font-family: sans-serif;
+    font-size: 16px;
+    color: #111;
+    background: #fff;
+    margin: 24px;
+    line-height: 1.45;
+  }
+  h1 { font-size: 20px; font-weight: normal; margin: 0 0 4px; }
+  p.lead { margin: 0 0 18px; }
+
+  input#insn {
+    font-family: var(--mono);
+    font-size: 20px;
+    padding: 6px 9px;
+    width: 360px;
+    border: 1px solid #888;
+  }
+  .examples { margin: 12px 0 0; color: #666; }
+  .examples .exlab { color: #999; margin-right: 12px; }
+  .examples a { color: #2356b8; cursor: pointer; text-decoration: none; border-bottom: 1px solid #cdd8ee; white-space: nowrap; }
+  .examples a:hover { border-bottom-color: #2356b8; }
+  .examples .dot { color: #c4c4c4; margin: 0 10px; }
+
+  /* role colors — used ONLY to group the matching parts */
+  .op  { color: var(--op); }
+  .rd  { color: var(--rd); }
+  .rs  { color: var(--rs); }
+  .imm { color: var(--imm); }
+
+  .echo { font-family: var(--mono); font-size: 20px; margin: 24px 0 10px; }
+  .echo .fmtinline { font-family: sans-serif; font-size: 14px; color: #777; margin-left: 14px; }
+
+  /* all-formats chart: every row is the format template; the active row fills in */
+  .chart { overflow-x: auto; border: 1px solid #cfcfcf; }
+  .chartinner { position: relative; min-width: 720px; }
+  .frow { display: grid; grid-template-columns: 40px repeat(32, 1fr); border-top: 1px solid #e4e4e4; }
+  .frow:first-child { border-top: none; }
+  .ruler .rcell { display: flex; justify-content: space-between; padding: 2px 5px; font-size: 13px; color: #777; }
+  .lab { grid-column: 1; display: flex; align-items: center; justify-content: center; color: #999; border-right: 1px solid #999; }
+  .cell { border-left: 1px solid #ececec; text-align: center; padding: 7px 2px; color: #888; }
+  .cnm { font-size: 13px; }
+  .cbits { font-family: var(--mono); font-size: 17px; margin-top: 3px; letter-spacing: 1px; }
+  /* active row: the selected layer — tinted, bits filled, role colors */
+  .frow.active { background: #f6f6f6; }
+  .frow.active .lab { color: #111; }
+  .frow.active .cell { color: #111; padding: 9px 2px; }
+  .frow.active .cell.op  { color: #9a6a3a; }   /* fixed control fields: muted */
+  .frow.active .cell.rd  { color: var(--rd); }
+  .frow.active .cell.rs  { color: var(--rs); }
+  .frow.active .cell.imm { color: var(--imm); }
+
+  /* machine code: labeled rows — binary groups of 4, hex digit under each, full word */
+  .mc { margin-top: 22px; }
+  .mclabel { color: #555; font-size: 16px; margin-bottom: 10px; }
+  .mcgrid { display: inline-grid; grid-template-columns: auto repeat(8, 4ch); column-gap: 16px; row-gap: 8px; align-items: baseline; font-family: var(--mono); }
+  .mcrlabel { font-family: sans-serif; font-size: 13px; color: #888; }
+  .mcbin { text-align: center; font-size: 18px; }
+  .mchex { text-align: center; font-size: 15px; color: #777; }
+  .mcword { grid-column: 2 / -1; font-size: 18px; }
+
+  .err { color: #c00; margin-top: 14px; }
+  .err:empty { display: none; }
+
+  /* quiet footer: which instructions the tool understands */
+  .supported { margin-top: 32px; padding-top: 14px; border-top: 1px solid #eee; color: #777; font-size: 13px; max-width: 900px; line-height: 1.7; }
+  .supported .suphead { color: #555; font-size: 16px; margin-bottom: 8px; }
+  .supported .shead { color: #444; }
+  .supported code { font-family: var(--mono); color: #555; }
+</style>
+</head>
+<body>
+  <h1>RISC-V Instruction Inspector</h1>
+  <p class="lead">Type an RV32I instruction to see which format it uses and how it encodes.</p>
+
+  <input id="insn" type="text" spellcheck="false" autocomplete="off" value="addi t0, sp, -1">
+  <div class="examples" id="examples"></div>
+
+  <div id="result">
+    <div class="echo" id="echo"></div>
+    <div class="chart" id="chart"></div>
+    <div class="mc" id="mc"></div>
+  </div>
+  <div class="err" id="err"></div>
+  <div class="supported" id="supported"></div>
+
+<script>
+(function () {
+  const REG = { zero:0, ra:1, sp:2, gp:3, tp:4, t0:5, t1:6, t2:7, s0:8, fp:8, s1:9,
+    a0:10,a1:11,a2:12,a3:13,a4:14,a5:15,a6:16,a7:17,
+    s2:18,s3:19,s4:20,s5:21,s6:22,s7:23,s8:24,s9:25,s10:26,s11:27,
+    t3:28,t4:29,t5:30,t6:31 };
+  for (let i=0;i<32;i++) REG['x'+i]=i;
+
+  const R  = (f7,f3) => ({fmt:'R',  f7,f3, op:0b0110011});
+  const I  = (f3)    => ({fmt:'I',  f3,    op:0b0010011});
+  const SH = (f7,f3) => ({fmt:'ISH',f7,f3, op:0b0010011});
+  const L  = (f3)    => ({fmt:'IL', f3,    op:0b0000011});
+  const S  = (f3)    => ({fmt:'S',  f3,    op:0b0100011});
+  const ISA = {
+    add:R(0,0), sub:R(0b0100000,0), sll:R(0,1), slt:R(0,2), sltu:R(0,3),
+    xor:R(0,4), srl:R(0,0b101), sra:R(0b0100000,0b101), or:R(0,0b110), and:R(0,0b111),
+    addi:I(0), slti:I(2), sltiu:I(3), xori:I(4), ori:I(0b110), andi:I(0b111),
+    slli:SH(0,1), srli:SH(0,0b101), srai:SH(0b0100000,0b101),
+    lb:L(0), lh:L(1), lw:L(2), lbu:L(4), lhu:L(5),
+    sb:S(0), sh:S(1), sw:S(2)
+  };
+  const MEAN = { add:'+', sub:'-', and:'&', or:'|', xor:'^', sll:'<<', srl:'>>', sra:'>>',
+    slt:'<', sltu:'<', addi:'+', andi:'&', ori:'|', xori:'^',
+    slli:'<<', srli:'>>', srai:'>>', slti:'<', sltiu:'<' };
+
+  const bin = (v,w) => ((v & ((1<<w)-1)) >>> 0).toString(2).padStart(w,'0');
+  const ABI = ['zero','ra','sp','gp','tp','t0','t1','t2','s0','s1','a0','a1','a2','a3','a4','a5','a6','a7','s2','s3','s4','s5','s6','s7','s8','s9','s10','s11','t3','t4','t5','t6'];
+  const regName = n => ABI[n];
+
+  function parseReg(t, where) {
+    const k = t.toLowerCase();
+    if (!(k in REG)) throw `"${t}" is not a register name (${where}).`;
+    return REG[k];
+  }
+  function parseImm(t) {
+    const s = t.trim();
+    if (/^[-+]?0x[0-9a-f]+$/i.test(s)) return parseInt(s,16);
+    if (/^[-+]?\d+$/.test(s)) return parseInt(s,10);
+    throw `"${t}" is not a number.`;
+  }
+
+  function assemble(text) {
+    const clean = text.trim().replace(/\s+/g,' ');
+    if (!clean) return null;
+    const m = clean.match(/^([a-z]+)\s+(.*)$/i);
+    if (!m) throw 'Type an instruction, e.g. addi t0, sp, -1';
+    const mnem = m[1].toLowerCase();
+    const spec = ISA[mnem];
+    if (!spec) throw `"${mnem}" is not an instruction this course covers.`;
+    const args = m[2].split(',').map(s=>s.trim()).filter(Boolean);
+
+    const tokens = [{t:mnem, role:'op'}];
+    const fields = [];
+    let word = 0, rd, rs1, rs2, imm, shamt;
+    const SEG = (name, role, value, hi, lo, vlabel) =>
+      ({name, role, value, hi, lo, width:hi-lo+1, bits:bin(value, hi-lo+1), vlabel});
+
+    if (spec.fmt === 'R') {
+      if (args.length !== 3) throw `${mnem} takes 3 registers: ${mnem} rd, rs1, rs2`;
+      rd=parseReg(args[0],'destination'); rs1=parseReg(args[1],'source 1'); rs2=parseReg(args[2],'source 2');
+      tokens.push({t:args[0],role:'rd'},{t:args[1],role:'rs'},{t:args[2],role:'rs'});
+      fields.push(
+        SEG('funct7','op',spec.f7,31,25,bin(spec.f7,7)),
+        SEG('rs2','rs',rs2,24,20,regName(rs2)+' ('+rs2+')'),
+        SEG('rs1','rs',rs1,19,15,regName(rs1)+' ('+rs1+')'),
+        SEG('funct3','op',spec.f3,14,12,bin(spec.f3,3)),
+        SEG('rd','rd',rd,11,7,regName(rd)+' ('+rd+')'),
+        SEG('opcode','op',spec.op,6,0,bin(spec.op,7)));
+      word=(spec.f7<<25)|(rs2<<20)|(rs1<<15)|(spec.f3<<12)|(rd<<7)|spec.op;
+    } else if (spec.fmt === 'I' || spec.fmt === 'IL') {
+      if (spec.fmt === 'IL') {
+        if (args.length !== 2) throw `${mnem} is a load: ${mnem} rd, offset(rs1)`;
+        rd=parseReg(args[0],'destination');
+        const lm = args[1].match(/^([-+]?(?:0x[0-9a-f]+|\d+))\s*\(\s*([a-z0-9]+)\s*\)$/i);
+        if (!lm) throw `Use ${mnem} rd, offset(rs1) — e.g. ${mnem} t0, 8(sp)`;
+        imm=parseImm(lm[1]); rs1=parseReg(lm[2],'base');
+        tokens.push({t:args[0],role:'rd'},{t:lm[1],role:'imm'},{t:'(',role:'punc'},{t:lm[2],role:'rs'},{t:')',role:'punc'});
+      } else {
+        if (args.length !== 3) throw `${mnem} takes: ${mnem} rd, rs1, immediate`;
+        rd=parseReg(args[0],'destination'); rs1=parseReg(args[1],'source'); imm=parseImm(args[2]);
+        tokens.push({t:args[0],role:'rd'},{t:args[1],role:'rs'},{t:args[2],role:'imm'});
+      }
+      if (imm<-2048||imm>2047) throw `The immediate ${imm} does not fit in 12 bits (−2048 to 2047).`;
+      const immF = imm & 0xFFF;
+      fields.push(
+        SEG('imm[11:0]','imm',immF,31,20,String(imm)),
+        SEG('rs1','rs',rs1,19,15,regName(rs1)+' ('+rs1+')'),
+        SEG('funct3','op',spec.f3,14,12,bin(spec.f3,3)),
+        SEG('rd','rd',rd,11,7,regName(rd)+' ('+rd+')'),
+        SEG('opcode','op',spec.op,6,0,bin(spec.op,7)));
+      word=((immF<<20)|(rs1<<15)|(spec.f3<<12)|(rd<<7)|spec.op)>>>0;
+    } else if (spec.fmt === 'ISH') {
+      if (args.length !== 3) throw `${mnem} takes: ${mnem} rd, rs1, shamt`;
+      rd=parseReg(args[0],'destination'); rs1=parseReg(args[1],'source'); shamt=parseImm(args[2]);
+      if (shamt<0||shamt>31) throw `The shift amount ${shamt} must be 0–31 (5-bit field).`;
+      tokens.push({t:args[0],role:'rd'},{t:args[1],role:'rs'},{t:args[2],role:'imm'});
+      fields.push(
+        SEG('funct7','op',spec.f7,31,25,bin(spec.f7,7)),
+        SEG('shamt','imm',shamt,24,20,String(shamt)),
+        SEG('rs1','rs',rs1,19,15,regName(rs1)+' ('+rs1+')'),
+        SEG('funct3','op',spec.f3,14,12,bin(spec.f3,3)),
+        SEG('rd','rd',rd,11,7,regName(rd)+' ('+rd+')'),
+        SEG('opcode','op',spec.op,6,0,bin(spec.op,7)));
+      word=((spec.f7<<25)|(shamt<<20)|(rs1<<15)|(spec.f3<<12)|(rd<<7)|spec.op)>>>0;
+    } else if (spec.fmt === 'S') {
+      if (args.length !== 2) throw `${mnem} is a store: ${mnem} rs2, offset(rs1)`;
+      rs2=parseReg(args[0],'source');
+      const sm = args[1].match(/^([-+]?(?:0x[0-9a-f]+|\d+))\s*\(\s*([a-z0-9]+)\s*\)$/i);
+      if (!sm) throw `Use ${mnem} rs2, offset(rs1) — e.g. ${mnem} t0, 8(sp)`;
+      imm=parseImm(sm[1]); rs1=parseReg(sm[2],'base');
+      if (imm<-2048||imm>2047) throw `The offset ${imm} does not fit in 12 bits (−2048 to 2047).`;
+      tokens.push({t:args[0],role:'rs'},{t:sm[1],role:'imm'},{t:'(',role:'punc'},{t:sm[2],role:'rs'},{t:')',role:'punc'});
+      const immF = imm & 0xFFF, immHi=(immF>>5)&0x7F, immLo=immF&0x1F;
+      fields.push(
+        SEG('imm[11:5]','imm',immHi,31,25,'hi 7'),
+        SEG('rs2','rs',rs2,24,20,regName(rs2)+' ('+rs2+')'),
+        SEG('rs1','rs',rs1,19,15,regName(rs1)+' ('+rs1+')'),
+        SEG('funct3','op',spec.f3,14,12,bin(spec.f3,3)),
+        SEG('imm[4:0]','imm',immLo,11,7,'lo 5'),
+        SEG('opcode','op',spec.op,6,0,bin(spec.op,7)));
+      word=((immHi<<25)|(rs2<<20)|(rs1<<15)|(spec.f3<<12)|(immLo<<7)|spec.op)>>>0;
+    }
+
+    const hex = '0x' + word.toString(16).toUpperCase().padStart(8,'0');
+    const reg = (n,role) => ({t:regName(n),role});
+    let means = [];
+    if (spec.fmt === 'R') {
+      if (mnem==='slt'||mnem==='sltu') means=[reg(rd,'rd'),{t:' = ('},reg(rs1,'rs'),{t:' < '},reg(rs2,'rs'),{t:') ? 1 : 0'}];
+      else means=[reg(rd,'rd'),{t:' = '},reg(rs1,'rs'),{t:' '+MEAN[mnem]+' '},reg(rs2,'rs')];
+    } else if (spec.fmt === 'I') {
+      if (mnem==='slti'||mnem==='sltiu') means=[reg(rd,'rd'),{t:' = ('},reg(rs1,'rs'),{t:' < '},{t:String(imm),role:'imm'},{t:') ? 1 : 0'}];
+      else means=[reg(rd,'rd'),{t:' = '},reg(rs1,'rs'),{t:' '+MEAN[mnem]+' '},{t:String(imm),role:'imm'}];
+    } else if (spec.fmt === 'ISH') {
+      means=[reg(rd,'rd'),{t:' = '},reg(rs1,'rs'),{t:' '+MEAN[mnem]+' '},{t:String(shamt),role:'imm'}];
+    } else if (spec.fmt === 'IL') {
+      means=[reg(rd,'rd'),{t:' = Mem['},reg(rs1,'rs'),{t:' + '},{t:String(imm),role:'imm'},{t:']'}];
+    } else if (spec.fmt === 'S') {
+      means=[{t:'Mem['},reg(rs1,'rs'),{t:' + '},{t:String(imm),role:'imm'},{t:'] = '},reg(rs2,'rs')];
+    }
+    return { fmt: spec.fmt.replace('ISH','I').replace('IL','I')+'-Type', tokens, fields, hex, word, means };
+  }
+
+  const $ = id => document.getElementById(id);
+  window.__assemble = assemble;   // exposed for the QA test harness
+  const rc = r => r==='op'?'op':r==='rd'?'rd':r==='rs'?'rs':r==='imm'?'imm':'';
+
+  // the six RV32I formats as display templates: [name, hiBit, loBit]
+  const FMT = [
+    {key:'R',  cells:[['funct7',31,25],['rs2',24,20],['rs1',19,15],['funct3',14,12],['rd',11,7],['opcode',6,0]]},
+    {key:'I',  cells:[['imm[11:0]',31,20],['rs1',19,15],['funct3',14,12],['rd',11,7],['opcode',6,0]]},
+    {key:'S',  cells:[['imm[11:5]',31,25],['rs2',24,20],['rs1',19,15],['funct3',14,12],['imm[4:0]',11,7],['opcode',6,0]]},
+    {key:'SB', cells:[['imm[12|10:5]',31,25],['rs2',24,20],['rs1',19,15],['funct3',14,12],['imm[4:1|11]',11,7],['opcode',6,0]]},
+    {key:'U',  cells:[['imm[31:12]',31,12],['rd',11,7],['opcode',6,0]]},
+    {key:'UJ', cells:[['imm[20|10:1|11|19:12]',31,12],['rd',11,7],['opcode',6,0]]}
+  ];
+
+  function render() {
+    let r;
+    try { r = assemble($('insn').value); }
+    catch (e) { $('err').textContent = typeof e==='string'?e:'Could not read that.'; return; }
+    $('err').textContent='';
+    if (!r) return;
+
+    // echo
+    let out='';
+    r.tokens.forEach((tk,i)=>{
+      if (i>0) {
+        const prev=r.tokens[i-1];
+        if (tk.t==='(' || tk.t===')' || prev.t==='(') out+='';
+        else if (i===1) out+=' ';
+        else if (prev.role==='punc') out+='';
+        else out+=', ';
+      }
+      if (tk.role==='punc') out+=tk.t;
+      else out+=`<span class="${rc(tk.role)}">${tk.t}</span>`;
+    });
+    out += ` <span class="fmtinline">${r.fmt}</span>`;
+    $('echo').innerHTML = out;
+
+    // formats chart: all six rows as templates, the matching row filled + lit
+    const activeKey = r.fmt.split('-')[0];
+    const col = (hi,lo) => `grid-column:${33-hi}/${34-lo}`;
+    const RCOLS = [[31,25],[24,20],[19,15],[14,12],[11,7],[6,0]];
+    let html = `<div class="frow ruler"><div class="lab"></div>` +
+      RCOLS.map(([hi,lo])=>`<div class="rcell" style="${col(hi,lo)}"><span>${hi}</span><span>${lo}</span></div>`).join('') + `</div>`;
+    html += FMT.map(F=>{
+      const active = F.key===activeKey;
+      let cells;
+      if (active) {
+        cells = r.fields.map(f=>`<div class="cell ${rc(f.role)}" style="${col(f.hi,f.lo)}"><div class="cnm">${f.name}</div><div class="cbits">${f.bits}</div></div>`).join('');
+      } else {
+        cells = F.cells.map(c=>`<div class="cell" style="${col(c[1],c[2])}"><div class="cnm">${c[0]}</div></div>`).join('');
+      }
+      return `<div class="frow${active?' active':''}"><div class="lab">${F.key}</div>${cells}</div>`;
+    }).join('');
+    $('chart').innerHTML = `<div class="chartinner">${html}</div>`;
+
+    // machine code: bits in groups of 4, hex digit under each, full hex below
+    const wbits = (r.word>>>0).toString(2).padStart(32,'0');
+    let bins='', hexs='';
+    for (let i=0;i<32;i+=4){ const g=wbits.slice(i,i+4); bins+=`<span class="mcbin">${g}</span>`; hexs+=`<span class="mchex">${parseInt(g,2).toString(16).toUpperCase()}</span>`; }
+    $('mc').innerHTML = `<div class="mclabel">Machine code</div><div class="mcgrid"><span class="mcrlabel">Binary</span>${bins}<span class="mcrlabel">Hex</span>${hexs}<span class="mcrlabel">Word</span><span class="mcword">${r.hex}</span></div>`;
+  }
+
+  const EXAMPLES = ['addi t0, sp, -1','sub t1, t2, s3','and s1, s2, s3','slli a0, a1, 4','lw t0, 8(sp)','sw a0, 0(sp)','srai t0, t1, 2'];
+  $('examples').innerHTML = '<span class="exlab">Examples</span>' + EXAMPLES.map(e=>`<a>${e}</a>`).join('<span class="dot">·</span>');
+
+  // quiet footer: list every instruction the tool understands, grouped
+  const GROUPS = [
+    ['Register (R-Type)', ['add','sub','and','or','xor','sll','srl','sra','slt','sltu']],
+    ['Immediate (I-Type)', ['addi','andi','ori','xori','slli','srli','srai','slti','sltiu']],
+    ['Load (I-Type)', ['lb','lh','lw','lbu','lhu']],
+    ['Store (S-Type)', ['sb','sh','sw']]
+  ];
+  $('supported').innerHTML = '<div class="suphead">Supported instructions</div>' + GROUPS.map(([label,list])=>
+    `<div><span class="shead">${label}:</span> <code>${list.join(', ')}</code></div>`).join('');
+  $('examples').addEventListener('click', e=>{ if(e.target.tagName==='A'){ $('insn').value=e.target.textContent; render(); $('insn').focus(); }});
+  $('insn').addEventListener('input', render);
+  render();
+})();
+</script>
+</body>
+</html>
